@@ -75,6 +75,23 @@ def test_partial_offload_fit():
     assert analysis.ram_needed_gb <= hardware.ram_usable_gb + 1e-9
 
 
+def test_partial_max_context_reports_split_and_rebalanced_values():
+    hardware = Hardware(ram_gb=16, vram_gb=8)
+    analysis = analyze(LLAMA, Q8, hardware, 8192)
+
+    assert analysis.status == STATUS_PARTIAL
+    assert analysis.max_context_tokens >= 8192
+    assert analysis.best_max_context_tokens > analysis.max_context_tokens
+
+
+def test_full_gpu_rebalanced_context_matches_normal_context():
+    hardware = Hardware(ram_gb=32, vram_gb=12)
+    analysis = analyze(LLAMA, Q4, hardware, 8192)
+
+    assert analysis.status == STATUS_FULL_GPU
+    assert analysis.best_max_context_tokens == analysis.max_context_tokens
+
+
 def test_cpu_only_fit():
     hardware = Hardware(ram_gb=32, vram_gb=0)
     analysis = analyze(LLAMA, Q4, hardware, 4096)

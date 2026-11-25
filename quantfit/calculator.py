@@ -70,6 +70,7 @@ class QuantAnalysis:
     gpu_layers: int
     gpu_fraction: float
     max_context_tokens: int
+    best_max_context_tokens: int
     context_fits: bool
     headroom_gb: float
     vram_headroom_gb: float
@@ -98,16 +99,14 @@ def kv_per_token_gb(model: ModelSpec, kv_bytes_per_element: float) -> float:
 
     Two tensors (keys and values) for every layer, using the model's number of
     key/value heads and head dimension. Grouped-query attention is handled by
-    ``kv_heads`` (which is smaller than the attention head count).
+    ``kv_heads`` (which is smaller than the attention head count). When a GGUF
+    file supplies per-layer KV head counts, their sum is used instead.
     """
-    return (
-        2.0
-        * model.layers
-        * model.kv_heads
-        * model.head_dim
-        * kv_bytes_per_element
-        / GB
-    )
+    if model.kv_heads_by_layer:
+        kv_head_total = sum(model.kv_heads_by_layer)
+    else:
+        kv_head_total = model.layers * model.kv_heads
+    return 2.0 * kv_head_total * model.head_dim * kv_bytes_per_element / GB
 
 
 def estimate_kv_cache_gb(
@@ -137,6 +136,37 @@ def _too_large_headroom(
         # On a non-unified machine, RAM is what blocks a CPU/partial fallback.
         headroom = ram_head
     return headroom, gpu_head, ram_head
+
+
+def _partial_context_capacity(
+    hardware: Hardware, weights_gb: float, layers: int
+) -> float:
+    """Best KV-cache capacity when splitting layers between GPU and CPU.
+
+    The split that maximizes context is not always the split chosen for the
+    requested context. This searches whole-layer splits so the reported maximum
+    reflects the best achievable partial-offload placement.
+    """
+    if (
+        layers <= 1
+        or hardware.vram_usable_gb <= 0
+        or hardware.ram_usable_gb <= 0
+    ):
+        return 0.0
+
+    best = 0.0
+    for gpu_layers in range(1, layers):
+        fraction = gpu_layers / layers
+        gpu_capacity = (
+            hardware.vram_usable_gb - GPU_RUNTIME_OVERHEAD_GB
+        ) / fraction - weights_gb
+        cpu_capacity = (
+            hardware.ram_usable_gb - CPU_RUNTIME_OVERHEAD_GB
+        ) / (1.0 - fraction) - weights_gb
+        capacity = min(gpu_capacity, cpu_capacity)
+        if capacity > best:
+            best = capacity
+    return best
 
 
 def estimate_max_context(
@@ -197,10 +227,7 @@ def estimate_max_context(
             )
             if hardware.vram_usable_gb > 0 and hardware.ram_usable_gb > 0:
                 capacity_candidates.append(
-                    hardware.combined_usable_gb
-                    - weights_gb
-                    - GPU_RUNTIME_OVERHEAD_GB
-                    - CPU_RUNTIME_OVERHEAD_GB
+                    _partial_context_capacity(hardware, weights_gb, model.layers)
                 )
         capacity = max([c for c in capacity_candidates if c > 0], default=0.0)
 
@@ -217,7 +244,10 @@ def analyze(
 ) -> QuantAnalysis:
     kv_type = validate_kv_type(kv_type)
     kv_bytes = KV_BYTES_PER_ELEMENT[kv_type]
-    weights = estimate_weights_gb(model.params_b, quantization.bpw)
+    if model.weights_gb_override is not None:
+        weights = model.weights_gb_override
+    else:
+        weights = estimate_weights_gb(model.params_b, quantization.bpw)
     kv_cache = estimate_kv_cache_gb(model, context_tokens, kv_bytes)
     per_token = kv_per_token_gb(model, kv_bytes)
 
@@ -303,6 +333,13 @@ def analyze(
         status=status,
         gpu_fraction=gpu_fraction,
     )
+    if status == STATUS_PARTIAL and per_token > 0:
+        best_capacity = _partial_context_capacity(hardware, weights, model.layers)
+        best_max_context = min(
+            int(max(0.0, best_capacity) / per_token), model.max_context
+        )
+    else:
+        best_max_context = max_context
     total_needed = weights + kv_cache + overhead
     fits = status != STATUS_TOO_LARGE
     context_fits = fits and context_tokens <= max_context
@@ -325,6 +362,7 @@ def analyze(
         gpu_layers=gpu_layers,
         gpu_fraction=gpu_fraction,
         max_context_tokens=max_context,
+        best_max_context_tokens=best_max_context,
         context_fits=context_fits,
         headroom_gb=headroom,
         vram_headroom_gb=vram_headroom,

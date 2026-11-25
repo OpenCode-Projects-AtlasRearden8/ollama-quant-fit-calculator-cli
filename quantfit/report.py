@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from . import __version__
 from .calculator import (
@@ -75,9 +75,16 @@ def recommendation(analysis: QuantAnalysis) -> str:
             f"layers fit on the GPU, so the rest run on the CPU. {model.name} at "
             f"{quant.name} needs roughly {_gb(analysis.total_needed_gb)} across "
             "VRAM and RAM. It will work, but expect slower output than a full-GPU "
-            "setup. Lowering the context or choosing a smaller quant may let more "
-            "layers stay on the GPU."
+            "setup. Choosing a smaller quant or a shorter context can free memory "
+            "for more GPU layers."
         )
+        if analysis.best_max_context_tokens > analysis.max_context_tokens:
+            text += (
+                f" If you move more layers to the CPU, the estimated maximum "
+                f"context rises to about "
+                f"{_tokens(analysis.best_max_context_tokens)} tokens, at the cost "
+                "of speed."
+            )
     elif analysis.status == STATUS_CPU_ONLY:
         text = (
             f"CPU only. {model.name} at {quant.name} fits in system RAM "
@@ -193,6 +200,11 @@ def model_dict(model: ModelSpec) -> Dict[str, object]:
         "max_context_tokens": model.max_context,
         "is_moe": model.is_moe,
         "notes": model.notes,
+        "source": model.source,
+        "weights_are_measured": model.weights_are_measured,
+        "kv_heads_by_layer": (
+            list(model.kv_heads_by_layer) if model.kv_heads_by_layer else None
+        ),
     }
 
 
@@ -236,6 +248,7 @@ def result_dict(analysis: QuantAnalysis) -> Dict[str, object]:
             "gpu_fraction": _round(analysis.gpu_fraction),
             "requested_context_tokens": analysis.context_tokens,
             "max_context_tokens": analysis.max_context_tokens,
+            "max_context_with_rebalancing_tokens": analysis.best_max_context_tokens,
             "context_fits": analysis.context_fits,
             "headroom_gb": _round(analysis.headroom_gb),
             "vram_headroom_gb": _round(analysis.vram_headroom_gb),
@@ -246,8 +259,10 @@ def result_dict(analysis: QuantAnalysis) -> Dict[str, object]:
     }
 
 
-def payload_single(analysis: QuantAnalysis) -> Dict[str, object]:
-    return {
+def payload_single(
+    analysis: QuantAnalysis, source: Optional[Dict[str, object]] = None
+) -> Dict[str, object]:
+    payload: Dict[str, object] = {
         "tool": "quantfit",
         "version": __version__,
         "model": model_dict(analysis.model),
@@ -256,13 +271,18 @@ def payload_single(analysis: QuantAnalysis) -> Dict[str, object]:
         "kv_cache_type": analysis.kv_type,
         "result": result_dict(analysis),
     }
+    if source is not None:
+        payload["source"] = source
+    return payload
 
 
-def payload_all(analyses: List[QuantAnalysis]) -> Dict[str, object]:
+def payload_all(
+    analyses: List[QuantAnalysis], source: Optional[Dict[str, object]] = None
+) -> Dict[str, object]:
     if not analyses:
         raise ValueError("At least one analysis is required")
     first = analyses[0]
-    return {
+    payload: Dict[str, object] = {
         "tool": "quantfit",
         "version": __version__,
         "model": model_dict(first.model),
@@ -271,6 +291,9 @@ def payload_all(analyses: List[QuantAnalysis]) -> Dict[str, object]:
         "kv_cache_type": first.kv_type,
         "results": [result_dict(a) for a in analyses],
     }
+    if source is not None:
+        payload["source"] = source
+    return payload
 
 
 def _render_memory(analysis: QuantAnalysis) -> List[str]:
@@ -284,7 +307,19 @@ def _render_memory(analysis: QuantAnalysis) -> List[str]:
     ]
 
 
-def render_single(analysis: QuantAnalysis) -> str:
+def _source_line(source: Optional[Dict[str, object]]) -> Optional[str]:
+    if not source or source.get("type") != "gguf":
+        return None
+    file_name = source.get("file_name", "model.gguf")
+    file_size = source.get("file_size_gb")
+    if isinstance(file_size, (int, float)):
+        return f"Source:       GGUF file {file_name} ({file_size:,.2f} GB on disk)"
+    return f"Source:       GGUF file {file_name}"
+
+
+def render_single(
+    analysis: QuantAnalysis, source: Optional[Dict[str, object]] = None
+) -> str:
     model = analysis.model
     quant = analysis.quantization
     hardware = analysis.hardware
@@ -294,15 +329,22 @@ def render_single(analysis: QuantAnalysis) -> str:
         "==========================================",
         f"Model:        {model.name} ({model.params_b:.1f}B parameters, "
         f"{model.layers} layers)",
-        f"Quantization: {quant.name} (~{quant.bpw:.2f} bits/weight, {quant.quality})",
-        f"Hardware:     {hardware.ram_gb:,.1f} GB RAM, {hardware.vram_gb:,.1f} GB VRAM"
-        + (" (unified)" if hardware.unified_memory else ""),
-        f"Usable:       {_gb(hardware.ram_usable_gb)} RAM, "
-        f"{_gb(hardware.vram_usable_gb)} VRAM",
-        f"Context:      {_tokens(analysis.context_tokens)} tokens "
-        f"({analysis.kv_type} KV cache)",
-        "",
     ]
+    source_line = _source_line(source)
+    if source_line:
+        lines.append(source_line)
+    lines.extend(
+        [
+            f"Quantization: {quant.name} (~{quant.bpw:.2f} bits/weight, {quant.quality})",
+            f"Hardware:     {hardware.ram_gb:,.1f} GB RAM, {hardware.vram_gb:,.1f} GB VRAM"
+            + (" (unified)" if hardware.unified_memory else ""),
+            f"Usable:       {_gb(hardware.ram_usable_gb)} RAM, "
+            f"{_gb(hardware.vram_usable_gb)} VRAM",
+            f"Context:      {_tokens(analysis.context_tokens)} tokens "
+            f"({analysis.kv_type} KV cache)",
+            "",
+        ]
+    )
     lines.extend(_render_memory(analysis))
     lines.extend(
         [
@@ -315,12 +357,20 @@ def render_single(analysis: QuantAnalysis) -> str:
     if analysis.max_context_tokens > 0:
         lines.append(
             f"Estimated max context: {_tokens(analysis.max_context_tokens)} tokens "
-            f"(model maximum: {_tokens(model.max_context)})"
+            f"at this layer split (model maximum: {_tokens(model.max_context)})"
         )
     else:
         lines.append(
             "Estimated max context: none - the model weights alone do not fit "
             f"(model maximum: {_tokens(model.max_context)})"
+        )
+    if (
+        analysis.status == STATUS_PARTIAL
+        and analysis.best_max_context_tokens > analysis.max_context_tokens
+    ):
+        lines.append(
+            f"With more layers on the CPU: up to "
+            f"{_tokens(analysis.best_max_context_tokens)} tokens (slower)."
         )
 
     if analysis.fits and analysis.context_fits:
@@ -331,6 +381,8 @@ def render_single(analysis: QuantAnalysis) -> str:
         )
 
     warning_list = warnings(analysis)
+    if source and isinstance(source.get("warnings"), list):
+        warning_list.extend(f"GGUF: {item}" for item in source["warnings"])
     if warning_list:
         lines.extend(["", "Notes"])
         lines.extend(f"  - {item}" for item in warning_list)
@@ -338,7 +390,11 @@ def render_single(analysis: QuantAnalysis) -> str:
     return "\n".join(lines)
 
 
-def render_all(analyses: List[QuantAnalysis], best: QuantAnalysis) -> str:
+def render_all(
+    analyses: List[QuantAnalysis],
+    best: QuantAnalysis,
+    source: Optional[Dict[str, object]] = None,
+) -> str:
     first = analyses[0]
     model = first.model
     hardware = first.hardware
@@ -351,13 +407,21 @@ def render_all(analyses: List[QuantAnalysis], best: QuantAnalysis) -> str:
         "QuantFit - quantization comparison",
         "==================================",
         f"Model:    {model.name} ({model.params_b:.1f}B parameters, {model.layers} layers)",
-        f"Hardware: {hardware.ram_gb:,.1f} GB RAM, {hardware.vram_gb:,.1f} GB VRAM"
-        + (" (unified)" if hardware.unified_memory else ""),
-        f"Context:  {_tokens(first.context_tokens)} tokens ({first.kv_type} KV cache)",
-        "",
-        header,
-        "-" * len(header),
     ]
+    source_line = _source_line(source)
+    if source_line:
+        lines.append(source_line)
+    lines.extend(
+        [
+            f"Hardware: {hardware.ram_gb:,.1f} GB RAM, {hardware.vram_gb:,.1f} GB VRAM"
+            + (" (unified)" if hardware.unified_memory else ""),
+            f"Context:  {_tokens(first.context_tokens)} tokens "
+            f"({first.kv_type} KV cache)",
+            "",
+            header,
+            "-" * len(header),
+        ]
+    )
     for analysis in analyses:
         lines.append(
             f"{analysis.quantization.name:<8} "

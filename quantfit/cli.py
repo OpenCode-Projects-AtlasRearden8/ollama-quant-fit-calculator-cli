@@ -15,6 +15,13 @@ from .calculator import (
     choose_quantization,
     validate_kv_type,
 )
+from .gguf import (
+    GGUFError,
+    GGUFInfo,
+    model_spec_from_gguf,
+    quantization_for_gguf,
+    read_gguf,
+)
 from .presets import (
     MODELS,
     QUANTIZATIONS,
@@ -36,6 +43,7 @@ examples:
   quantfit --model llama3-70b --quant Q4_K_M --ram 64 --vram 24 --context 8192
   quantfit --model qwen2.5-7b --all-quants --ram 16 --vram 8
   quantfit --params 7 --layers 32 --kv-heads 8 --head-dim 128 --ram 16 --vram 0
+  quantfit --gguf ./models/llama-3-8b-Q4_K_M.gguf --ram 32 --vram 12
   quantfit --list-models
   quantfit --list-quants
   quantfit --ram 32 --vram 12 --json
@@ -63,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preset model key (see --list-models). Defaults to llama3-8b.",
     )
     model_group.add_argument(
+        "--gguf",
+        metavar="PATH",
+        help="Read architecture and exact file size from a local GGUF file.",
+    )
+    model_group.add_argument(
         "--params", type=float, help="Custom model size in billions of parameters"
     )
     model_group.add_argument("--layers", type=int, help="Custom model layer count")
@@ -74,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-context", type=int, help="Custom model maximum context"
     )
     model_group.add_argument(
-        "--name", default="Custom model", help="Display name for a custom model"
+        "--name", default=None, help="Display name for a custom model"
     )
 
     quant_group = parser.add_argument_group("quantization and context")
@@ -177,7 +190,7 @@ def _resolve_model(parser: argparse.ArgumentParser, args: argparse.Namespace):
             )
         try:
             return custom_model(
-                name=args.name,
+                name=args.name or "Custom model",
                 params_b=args.params,
                 layers=args.layers,
                 kv_heads=args.kv_heads,
@@ -230,6 +243,62 @@ def _validate_hardware(parser: argparse.ArgumentParser, args: argparse.Namespace
     )
 
 
+def _resolve_gguf(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple:
+    conflicts = []
+    if args.model is not None:
+        conflicts.append("--model")
+    for flag, value in (
+        ("--params", args.params),
+        ("--layers", args.layers),
+        ("--heads", args.heads),
+        ("--kv-heads", args.kv_heads),
+        ("--head-dim", args.head_dim),
+        ("--hidden", args.hidden),
+        ("--max-context", args.max_context),
+        ("--name", args.name),
+    ):
+        if value is not None:
+            conflicts.append(flag)
+    if conflicts:
+        parser.error(
+            "--gguf cannot be combined with " + ", ".join(conflicts) + "."
+        )
+    if args.all_quants:
+        parser.error(
+            "--all-quants cannot be combined with --gguf. Run --all-quants "
+            "without --gguf to compare estimated quantization sizes."
+        )
+    try:
+        info = read_gguf(args.gguf)
+    except (OSError, GGUFError) as exc:
+        parser.error(f"Could not read GGUF file: {exc}")
+    return model_spec_from_gguf(info), info
+
+
+def _gguf_source(info: GGUFInfo) -> dict:
+    bpw = info.derived_bpw
+    return {
+        "type": "gguf",
+        "file_name": info.file_name,
+        "file_size_gb": round(info.file_size_gb, 3),
+        "file_size_bytes": info.file_size_bytes,
+        "architecture": info.architecture,
+        "gguf_version": info.version,
+        "tensor_count": info.tensor_count,
+        "derived_bits_per_weight": round(bpw, 3) if bpw is not None else None,
+        "warnings": list(info.warnings),
+    }
+
+
+def _source_for_model(model) -> dict:
+    source = {"type": model.source}
+    if model.source == "custom":
+        source["name"] = model.name
+    return source
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -241,8 +310,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         _list_quants()
         return 0
 
+    if args.gguf is not None:
+        model, gguf_info = _resolve_gguf(parser, args)
+        hardware = _validate_hardware(parser, args)
+        try:
+            quant = quantization_for_gguf(gguf_info, args.quant)
+        except ValueError as exc:
+            parser.error(str(exc))
+        analysis = analyze(
+            model,
+            quant,
+            hardware,
+            args.context,
+            args.kv_type,
+        )
+        source = _gguf_source(gguf_info)
+        if args.json:
+            print(json.dumps(payload_single(analysis, source), indent=2))
+        else:
+            print(render_single(analysis, source))
+        return 0
+
     model = _resolve_model(parser, args)
     hardware = _validate_hardware(parser, args)
+    source = _source_for_model(model)
 
     if args.all_quants:
         analyses = analyze_all(
@@ -254,9 +345,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         best = choose_quantization(analyses)
         if args.json:
-            print(json.dumps(payload_all(analyses), indent=2))
+            print(json.dumps(payload_all(analyses, source), indent=2))
         else:
-            print(render_all(analyses, best))
+            print(render_all(analyses, best, source))
         return 0
 
     if args.quant.strip().lower() == "auto":
@@ -282,9 +373,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     if args.json:
-        print(json.dumps(payload_single(analysis), indent=2))
+        print(json.dumps(payload_single(analysis, source), indent=2))
     else:
-        print(render_single(analysis))
+        print(render_single(analysis, source))
     return 0
 
 

@@ -32,10 +32,17 @@ class ModelSpec:
     max_context: int
     active_params_b: Optional[float] = None
     notes: str = ""
+    weights_gb_override: Optional[float] = None
+    kv_heads_by_layer: Optional[Tuple[int, ...]] = None
+    source: str = "preset"
 
     @property
     def is_moe(self) -> bool:
         return self.active_params_b is not None
+
+    @property
+    def weights_are_measured(self) -> bool:
+        return self.weights_gb_override is not None
 
 
 QUANTIZATIONS: Tuple[Quantization, ...] = (
@@ -289,4 +296,5 @@ def custom_model(
         hidden_size=resolved_hidden,
         max_context=max_context,
         notes="User-supplied architecture.",
+        source="custom",
     )
